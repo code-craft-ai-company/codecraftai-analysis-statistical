@@ -17,6 +17,7 @@ from typing import Any
 from collections.abc import Iterator
 
 from ccai.analysis.statistical.execution.columnbuilder import ColumnBuilder
+from ccai.analysis.statistical.missing.missingfactory import MISSING
 
 
 class ColumnFrame:
@@ -148,15 +149,19 @@ class ColumnFrame:
         """
             Build a :class:`ColumnFrame` from a list of row dicts.
 
-            :param rows: A list of row dictionaries.
+            :param rows: A list of row dictionaries. Columns are the union of
+                         every row's keys in first-seen order (the reference
+                         engine emits a conditionally assigned variable only
+                         from the first row that assigns it); a row that lacks
+                         a column holds :data:`MISSING` in it.
 
             :returns: A new :class:`ColumnFrame`.
         """
         if len(rows) == 0:
             rtnval = cls(columns={}, row_count=0, order=[])
         else:
-            order = list(rows[0].keys())
-            cols = {name: np.array([row.get(name) for row in rows])
+            order = ColumnBuilder.column_names(rows=rows)
+            cols = {name: np.array([row.get(name, MISSING) for row in rows])
                     for name in order}
             rtnval = cls(columns=cols, row_count=len(rows), order=order)
         return rtnval

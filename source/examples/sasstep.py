@@ -15,16 +15,43 @@ This revision closes the variable-tracking gaps:
 
 The register file is now its own object, RecordFrame; ObservationEngine owns one
 and drives it through the implicit loop.
+
+SAS semantics (decision D28, 2026-12):
+  * a step whose logic calls output() has no implicit output on ANY iteration
+    (OUTPUT statement rule, decided before the first row is read);
+  * IN= flags stay 1 for the rest of the BY group once a data set contributed;
+  * missing values propagate through arithmetic and are false in conditions;
+  * variable names (slots, BY, KEEP/DROP/RENAME, first./last./IN=) are
+    case-insensitive; the spelling of the first reference is kept for output;
+  * source columns: char length is not taken from the first row (dict rows carry
+    no data set descriptor) and a leading NULL does not type a column as num;
+  * a BY variable absent from the input is an error; NULL BY values sort as
+    missing (lowest);
+  * bad numerics / NaN / inf become missing (bad text with a NOTE); dates and
+    datetimes from drivers become SAS date / datetime values;
+  * w.d formats round and right-align (BESTw. fallback on overflow); an
+    unreadable spec or unknown informat is an error; DATE informat two-digit
+    years use YEARCUTOFF=1940.
 """
 from __future__ import annotations
 
+import calendar
+import datetime as _dt
+import functools
+import inspect
+import logging
+import math
+import numbers
 import re
 import sys
+import types as _types
 from abc import ABC, abstractmethod
 from collections import deque
 from datetime import date, timedelta
 from enum import Enum, auto
 from typing import Any, Callable, Optional
+
+_log = logging.getLogger("sasstep")
 
 __all__ = [
     "Missing", "MISSING", "missing", "Phase",
@@ -50,6 +77,11 @@ class Missing:
             cls._cache[tag] = obj
         return cls._cache[tag]
 
+    # copy / pickle go through the tag cache (never retag a cached instance)
+    def __reduce__(self): return (Missing, (self.tag,))
+    def __copy__(self): return self
+    def __deepcopy__(self, memo): return self
+
     def _order(self) -> int:
         if self.tag == "_": return -2
         if self.tag == "":  return -1
@@ -70,6 +102,17 @@ class Missing:
     def __gt__(self, other): return not self.__le__(other)
     def __ge__(self, other): return not self.__lt__(other)
     def __hash__(self): return hash(("__missing__", self.tag))
+
+    # SAS: a missing operand makes the result missing; missing is false
+    def __bool__(self): return False
+    def _prop(self, other):
+        return Missing("") if isinstance(other, (Missing, numbers.Number)) else NotImplemented
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _prop
+    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _prop
+    __mod__ = __rmod__ = __pow__ = __rpow__ = _prop
+    def __neg__(self): return Missing("")
+    def __pos__(self): return Missing("")
+    def __abs__(self): return Missing("")
 
 
 MISSING = Missing("")          # the plain numeric missing, "."
@@ -98,19 +141,43 @@ TYPES: dict[str, TypeHandler] = {}
 def register_type(handler: TypeHandler): TYPES[handler.name] = handler
 
 
+_DT_EPOCH = _dt.datetime(1960, 1, 1)
+
+
+def _note_invalid(value):
+    _log.info("NOTE: Invalid numeric data, %r, has been set to missing.", value)
+
+
 def _coerce_num(value, length):
     if isinstance(value, Missing): return value
+    if value is None:              return MISSING  # SQL NULL
     if isinstance(value, bool):    return 1 if value else 0
-    if isinstance(value, (int, float)): return value      # native kept (SAS: float64)
-    try:    return float(value)
-    except (TypeError, ValueError):
-        return MISSING                            # permissive: bad numeric -> missing
+    if isinstance(value, int):     return value    # native kept (SAS: float64)
+    if isinstance(value, float):
+        if math.isnan(value): return MISSING      # SAS has no NaN
+        if math.isinf(value): _note_invalid(value); return MISSING
+        return value
+    if isinstance(value, _dt.datetime):           # SAS datetime: s since 01JAN1960
+        d = value.replace(tzinfo=None) - _DT_EPOCH
+        s = d.days * 86400 + d.seconds
+        return s if d.microseconds == 0 else s + d.microseconds / 1e6
+    if isinstance(value, _dt.date):               # SAS date: days since 01JAN1960
+        return (value - _EPOCH).days
+    if isinstance(value, _dt.time):               # SAS time: s since midnight
+        s = value.hour * 3600 + value.minute * 60 + value.second
+        return s if value.microsecond == 0 else s + value.microsecond / 1e6
+    try:    f = float(value)
+    except (TypeError, ValueError): f = None
+    if f is None or not math.isfinite(f):
+        _note_invalid(value); return MISSING      # permissive: bad numeric -> missing + NOTE
+    return f
 
 
 def _coerce_char(value, length):
-    if isinstance(value, Missing): return ""      # char missing == blank
+    if isinstance(value, Missing) or value is None: return ""   # char missing == blank
     s = value if isinstance(value, str) else format_value(value, None)
     return s[:length]                             # fixed length: silent truncation
+                                                  # (length None: source column, no limit)
 
 
 register_type(TypeHandler(NUM, _coerce_num, MISSING, 8))
@@ -136,17 +203,38 @@ _SPEC = re.compile(r"^(\$?[A-Za-z]*)(\d+)?\.?(\d+)?$")
 def _parse_spec(spec: Optional[str]):
     if not spec: return "", None, None
     m = _SPEC.match(spec)
-    if not m: return "", None, None
+    if not m: raise ValueError(f"Unable to parse the format specification {spec!r}")
     name, w, d = m.group(1).upper(), m.group(2), m.group(3)
     return name, (int(w) if w else None), (int(d) if d else None)
+
+def _best(v, w, d):
+    """w.d overflow: fewer decimals, then E-notation, then asterisks (BESTw.)."""
+    for dd in range(d - 1, -1, -1):
+        t = f"{v:.{dd}f}"
+        if len(t) <= w: return t.rjust(w)
+    for p in range(max(w - 1, 0), -1, -1):
+        m, e = f"{v:.{p}E}".split("E"); t = f"{m}E{int(e)}"
+        if len(t) <= w: return t.rjust(w)
+    return "*" * w
+
+def _wd(v, w, d):
+    """SAS w.d: round to d places, right-align in w."""
+    if not isinstance(v, numbers.Number): return str(v)
+    t = f"{v:.{d or 0}f}"
+    if w is None: return t
+    return t.rjust(w) if len(t) <= w else _best(v, w, d or 0)
 
 def format_value(value, spec: Optional[str]) -> str:
     """Apply a format spec to a value (the PUT operation)."""
     if isinstance(value, Missing): return repr(value)
     name, w, d = _parse_spec(spec)
     fn = FORMATS.get(name)
-    if fn is None:                                # default (BEST. / $.)
-        if isinstance(value, float) and value.is_integer():
+    if fn is None:
+        if name:
+            raise KeyError(f"No format converter is registered for {name!r}")
+        if w is not None or d is not None:      # w.d
+            return _wd(value, w, d)
+        if isinstance(value, float) and value.is_integer():   # default (BEST. / $.)
             return str(int(value))
         return str(value)
     return fn(value, w, d)
@@ -155,6 +243,8 @@ def input_value(text: str, spec: Optional[str]) -> Any:
     """Apply an informat to raw text (the INPUT operation)."""
     name, w, _ = _parse_spec(spec)
     fn = INFORMATS.get(name)
+    if fn is None and name:
+        raise KeyError(f"No informat converter is registered for {name!r}")
     return fn(text, w) if fn else text
 
 # --- a few built-ins, to demonstrate the registry (not exhaustive) ---------
@@ -169,8 +259,26 @@ register_format("DATE",   lambda v, w, d: (_EPOCH + timedelta(days=int(v))).strf
     _MONTHS[(_EPOCH + timedelta(days=int(v))).month - 1]))
 register_format("$",      lambda v, w, d: str(v).ljust(w or len(str(v)))[: (w or len(str(v)))])
 
-register_informat("DATE",   lambda t, w: (
-    date(int(t[5:9]), _MONTHS.index(t[2:5].upper()) + 1, int(t[0:2])) - _EPOCH).days)
+YEARCUTOFF = 1940
+_DATE_IN = re.compile(r"^\s*(\d{1,2})[\s\-/.:,]?([A-Za-z]{3})[\s\-/.:,]?(\d{4}|\d{2})\s*$")
+
+def _date_informat(t, w):
+    """DATEw.: ddmmmyy / ddmmmyyyy in the first w chars; yy via YEARCUTOFF."""
+    m = _DATE_IN.match(t if w is None else t[:w])
+    if m:
+        day, mon, yr = int(m.group(1)), m.group(2).upper(), m.group(3)
+        year = int(yr)
+        if len(yr) == 2:
+            year = YEARCUTOFF - YEARCUTOFF % 100 + year
+            if year < YEARCUTOFF: year += 100
+        if mon in _MONTHS and 1 <= year <= 9999:
+            month = _MONTHS.index(mon) + 1
+            if 1 <= day <= calendar.monthrange(year, month)[1]:
+                return (date(year, month, day) - _EPOCH).days
+    _log.info("NOTE: Invalid argument to DATE informat, %r, has been set to missing.", t)
+    return MISSING
+
+register_informat("DATE",   _date_informat)
 register_informat("DOLLAR", lambda t, w: float(t.replace("$", "").replace(",", "")))
 register_informat("COMMA",  lambda t, w: float(t.replace(",", "")))
 
@@ -212,10 +320,37 @@ class Reader(ABC):
         """
 
 
+class _CIDict(dict):
+    """Case-insensitive names (SAS); keeps the first spelling for output."""
+    def __init__(self, init=None):
+        super().__init__(); self._ix = {}
+        for k, v in (dict(init) if init else {}).items(): self[k] = v
+    def _k(self, k): return self._ix.get(k.casefold(), k) if isinstance(k, str) else k
+    def __getitem__(self, k): return super().__getitem__(self._k(k))
+    def __setitem__(self, k, v):
+        if isinstance(k, str): self._ix.setdefault(k.casefold(), k)
+        super().__setitem__(self._k(k), v)
+    def __contains__(self, k): return super().__contains__(self._k(k))
+    def get(self, k, default=None): return super().get(self._k(k), default)
+
+
+def _by_key(row, by):
+    """BY key: case-insensitive lookup; absent -> error; NULL/NaN -> missing."""
+    out = []
+    for b in by:
+        if b not in row:
+            hit = [k for k in row if isinstance(k, str) and k.casefold() == b.casefold()]
+            if not hit: raise KeyError(f"BY variable {b} is not on input data set.")
+            b = hit[0]
+        v = row[b]
+        out.append(MISSING if v is None or (isinstance(v, float) and math.isnan(v)) else v)
+    return tuple(out)
+
+
 class SetReader(Reader):
     def __init__(self, source, by=None):
         self._src = _Peekable(source); self._by = by or []
-    def _key(self, r): return tuple(r.get(b) for b in self._by) if r is not None else None
+    def _key(self, r): return _by_key(r, self._by) if r is not None else None
     def has_more(self): return self._src.peek() is not None
     def next_obs(self):
         row = self._src.pop()
@@ -226,8 +361,9 @@ class MergeReader(Reader):
     def __init__(self, sources, by, in_flags=None):
         self._cur = {n: _Peekable(s) for n, s in sources.items()}
         self._by = by; self._in = in_flags or {}
-        self._work = {}; self._group = None; self._active = False
-    def _key(self, r): return tuple(r.get(b) for b in self._by)
+        self._work = _CIDict(); self._group = None; self._active = False
+        self._contributed = set()
+    def _key(self, r): return _by_key(r, self._by)
     def _min_front(self):
         ks = [self._key(c.peek()) for c in self._cur.values() if c.peek() is not None]
         return min(ks) if ks else None
@@ -236,13 +372,15 @@ class MergeReader(Reader):
         if not self._active:
             g = self._min_front()
             if g is None: raise StopIteration
-            self._group = g; self._active = True
+            self._group = g; self._active = True; self._contributed = set()
             for k in list(self._work): self._work[k] = MISSING
         in_result = {}
         for name, cur in self._cur.items():
             front = cur.peek()
             matched = front is not None and self._key(front) == self._group
-            if name in self._in: in_result[self._in[name]] = 1 if matched else 0
+            if matched: self._contributed.add(name)
+            # SAS IN=: stays 1 for the rest of the BY group once contributed
+            if name in self._in: in_result[self._in[name]] = 1 if name in self._contributed else 0
             if matched:
                 for k, v in cur.pop().items(): self._work[k] = v
         for b, v in zip(self._by, self._group): self._work[b] = v
@@ -265,12 +403,13 @@ class Slot:
         self.stype = stype; self.length = length
         self.fmt = fmt; self.informat = informat
         self.retain = retain
-        self.value = TYPES[stype].missing if stype == NUM else ""
+        self.value = TYPES[stype].missing
 
 
 class RecordFrame:
     def __init__(self):
-        self._slots: dict[str, Slot] = {}        # insertion order == PDV order
+        self._slots = _CIDict()                   # insertion order == PDV order
+        self._untyped = set()                     # source columns seen only as NULL
 
     # -- declaration / typing --
     def declare(self, name, stype=NUM, length=None, fmt=None, informat=None,
@@ -280,6 +419,7 @@ class RecordFrame:
         if init is not None:
             slot.value = TYPES[stype].coerce(init, length)
         self._slots[name] = slot
+        self._untyped.discard(name.casefold())
         return slot
 
     # -- value access with coercion --
@@ -292,6 +432,8 @@ class RecordFrame:
             length = len(value) if (st == CHAR and isinstance(value, str)) \
                 else TYPES[st].default_length
             slot = self.declare(name, st, length)
+        elif name.casefold() in self._untyped and not _is_null(value):
+            _source_type(slot, value); self._untyped.discard(name.casefold())
         slot.value = TYPES[slot.stype].coerce(value, slot.length)
 
     # -- retain / reset (the load-bearing rule) --
@@ -300,10 +442,15 @@ class RecordFrame:
     def reset_non_retained(self):
         for slot in self._slots.values():
             if not slot.retain:
-                slot.value = TYPES[slot.stype].missing if slot.stype == NUM else ""
+                slot.value = TYPES[slot.stype].missing
     def load(self, row):                          # source read: set + retain
         for k, v in row.items():
-            self.set(k, v); self._slots[k].retain = True
+            slot = self._slots.get(k)
+            if slot is None:                      # type from first non-null value;
+                slot = self.declare(k, NUM)       # char length NOT from row 1
+                if _is_null(v): self._untyped.add(k.casefold())
+                else: _source_type(slot, v)
+            self.set(k, v); slot.retain = True
 
     # -- formatting (PUT) --
     def formatted(self, name, spec=None):
@@ -313,13 +460,25 @@ class RecordFrame:
 
     # -- output projection (KEEP / DROP / RENAME) --
     def snapshot(self, keep=None, drop=None, rename=None):
-        rename = rename or {}
+        rename = _CIDict(rename or {})
+        keep = None if keep is None else {k.casefold() for k in keep}
+        drop = {k.casefold() for k in (drop or [])}
         out = {}
         for name, slot in self._slots.items():
-            if keep is not None and name not in keep: continue
-            if drop and name in drop: continue
+            if keep is not None and name.casefold() not in keep: continue
+            if name.casefold() in drop: continue
             out[rename.get(name, name)] = slot.value
         return out
+
+
+def _is_null(v):
+    return v is None or isinstance(v, Missing) or (isinstance(v, float) and math.isnan(v))
+
+
+def _source_type(slot, value):
+    """Type a source column from its first non-null value; char gets no fixed length."""
+    slot.stype = _infer_type(value)
+    slot.length = None if slot.stype == CHAR else TYPES[slot.stype].default_length
 
 
 # ============================================================================
@@ -344,11 +503,28 @@ class _StatefulFunctions:
 
 
 # ============================================================================
+# OUTPUT detection: in SAS a step with an OUTPUT statement has no implicit
+# output at the bottom of any iteration -- decided at compile time.
+# ============================================================================
+def _calls_output(logic) -> bool:
+    declared = getattr(logic, "explicit_output", None)
+    if isinstance(declared, bool): return declared
+    while isinstance(logic, functools.partial): logic = logic.func
+    if inspect.ismethod(logic): logic = logic.__func__
+    code = getattr(logic, "__code__", None) or getattr(
+        getattr(type(logic), "__call__", None), "__code__", None)
+    def mentions(c):
+        return "output" in c.co_names or any(
+            isinstance(k, _types.CodeType) and mentions(k) for k in c.co_consts)
+    return code is not None and mentions(code)
+
+
+# ============================================================================
 # ObservationEngine -- the implicit-loop iterator; owns a RecordFrame.
 # ============================================================================
 class ObservationEngine(_StatefulFunctions):
     def __init__(self, reader, logic, by=None, retain=None, declare=None,
-                 keep=None, drop=None, rename=None):
+                 keep=None, drop=None, rename=None, explicit_output=None):
         self._reader = reader; self._logic = logic; self._by = by or []
         self._frame = RecordFrame()
         if hasattr(reader, "declarations"):       # source-supplied schema (e.g. DB cursor)
@@ -367,10 +543,12 @@ class ObservationEngine(_StatefulFunctions):
         self._keep, self._drop, self._rename = keep, drop, rename
 
         self._prev_key = None
-        self.first = {}; self.last = {}; self.in_ = {}
+        self.first = _CIDict(); self.last = _CIDict(); self.in_ = _CIDict()
         self.n = 0; self.eof = False
         self._lagq = {}
-        self._outbuf = deque(); self._explicit_output = False; self._deleted = False
+        self._explicit_output = (_calls_output(logic) if explicit_output is None
+                                 else explicit_output)
+        self._outbuf = deque(); self._deleted = False
         self.phase = Phase.TOP_OF_STEP
 
     # variable access delegates to the frame
@@ -381,8 +559,10 @@ class ObservationEngine(_StatefulFunctions):
     def put(self, name, spec=None): return self._frame.formatted(name, spec)
 
     def output(self):
+        if not self._explicit_output:             # production raises SemanticError
+            raise RuntimeError("output() in logic set up for implicit output; "
+                               "pass explicit_output=True")
         self._outbuf.append(self._frame.snapshot(self._keep, self._drop, self._rename))
-        self._explicit_output = True
     def delete(self): self._deleted = True
 
     def __iter__(self): return self
@@ -401,19 +581,21 @@ class ObservationEngine(_StatefulFunctions):
         if self.phase is Phase.DONE: raise StopIteration
         # TOP OF STEP
         self._frame.reset_non_retained()
-        self._explicit_output = False; self._deleted = False
+        self._deleted = False
         # READ
         if not self._reader.has_more():
             self.phase = Phase.DONE; raise StopIteration
         row, in_flags, cur_key, next_key = self._reader.next_obs()
+        if self._by and (cur_key is None or len(cur_key) != len(self._by)):
+            raise RuntimeError("engine by= needs the same by= on the reader")
         self.n += 1
         self._frame.load(row)
-        self.in_ = in_flags
+        self.in_ = _CIDict(in_flags)
         self.eof = not self._reader.has_more()
         self._flags(cur_key, next_key)
         # EXECUTE
         self._logic(self)
-        # BOTTOM
+        # BOTTOM: implicit output only when the step has no output() at all
         if not self._deleted and not self._explicit_output:
             self._outbuf.append(self._frame.snapshot(self._keep, self._drop, self._rename))
 
@@ -427,7 +609,7 @@ if __name__ == "__main__":
         for r in rows:
             print("  " + "  ".join(f"{k}={v}" for k, v in r.items()))
 
-    # (1) by-group accumulate  -- unchanged behavior
+    # (1) by-group accumulate -- one row per customer (OUTPUT suppresses implicit output)
     sales = [
         {"region": "East", "customer": "A", "amount": 10},
         {"region": "East", "customer": "A", "amount": 15},
@@ -443,7 +625,7 @@ if __name__ == "__main__":
          list(ObservationEngine(SetReader(sales, by=["region", "customer"]),
               accumulate, by=["region", "customer"], retain={"total": 0})))
 
-    # (2) match-merge -- unchanged behavior
+    # (2) match-merge -- IN= stays 1 for the whole BY group
     A = [{"id": 1, "a": 10}, {"id": 1, "a": 20}, {"id": 2, "a": 30}]
     B = [{"id": 1, "b": 100}, {"id": 2, "b": 200}, {"id": 2, "b": 300}]
     mr = MergeReader({"A": A, "B": B}, by=["id"], in_flags={"A": "inA", "B": "inB"})

@@ -123,11 +123,8 @@ class AstLowerer(ast.NodeVisitor):
         if (isinstance(func, ast.Attribute)
                 and self._is_pdv(func.value)
                 and (func.attr == "lag" or func.attr == "dif")):
-            arg_ir = self.lower_expr(node=node.args[0])
-            if len(node.args) > 1:
-                depth = node.args[1].value
-            else:
-                depth = 1
+            value_node, depth = self._lag_arguments(node=node, func_name=func.attr)
+            arg_ir = self.lower_expr(node=value_node)
             site_id = func.lineno * 1000 + func.col_offset
             if func.attr == "lag":
                 rtnval = LagNode(arg=arg_ir, n=depth, site=site_id)
@@ -138,6 +135,51 @@ class AstLowerer(ast.NodeVisitor):
             raise UnsupportedError(err_msg)
         return rtnval
 
+    def _lag_arguments(self, node: ast.Call, func_name: str) -> tuple[ast.AST, int]:
+        """
+            Resolve the ``value`` and ``n`` arguments of a ``pdv.lag(...)`` /
+            ``pdv.dif(...)`` call, given positionally or by keyword.
+
+            :param node: The :class:`ast.Call` node.
+            :param func_name: ``"lag"`` or ``"dif"``.
+
+            :returns: A tuple ``(value_node, depth)``.
+            :raises UnsupportedError: For a missing value, an unknown or
+                                      duplicate argument, or a depth that is
+                                      not an integer literal of at least 1.
+        """
+        arguments: dict = {}
+        for position, arg_node in enumerate(node.args):
+            if isinstance(arg_node, ast.Starred) or position > 1:
+                err_msg = "Unsupported {} arguments: {}".format(func_name, ast.dump(node))
+                raise UnsupportedError(err_msg)
+            arguments[("value", "n")[position]] = arg_node
+        for keyword in node.keywords:
+            if keyword.arg not in ("value", "n") or keyword.arg in arguments:
+                err_msg = "Unsupported {} arguments: {}".format(func_name, ast.dump(node))
+                raise UnsupportedError(err_msg)
+            arguments[keyword.arg] = keyword.value
+
+        value_node = arguments.get("value")
+        if value_node is None:
+            err_msg = "{} call without a value: {}".format(func_name, ast.dump(node))
+            raise UnsupportedError(err_msg)
+
+        depth_node = arguments.get("n")
+        if depth_node is None:
+            depth = 1
+        elif (isinstance(depth_node, ast.Constant)
+              and type(depth_node.value) is int
+              and depth_node.value >= 1):
+            depth = depth_node.value
+        else:
+            err_msg = "{} depth must be an integer literal >= 1: {}".format(
+                func_name, ast.dump(depth_node))
+            raise UnsupportedError(err_msg)
+
+        rtnval = (value_node, depth)
+        return rtnval
+
     def lower_stmt(self, node: ast.AST) -> Any:
         """
             Lower a Python statement AST to an IR statement node.
@@ -145,7 +187,10 @@ class AstLowerer(ast.NodeVisitor):
             :param node: An :mod:`ast` statement node.
 
             :returns: An IR statement node, or ``None`` for ``pass``.
-            :raises UnsupportedError: When ``node`` is outside the sublanguage.
+            :raises UnsupportedError: When ``node`` is outside the sublanguage,
+                                      including any ``return`` (only a final,
+                                      top-level bare ``return`` is accepted,
+                                      and :func:`lower` strips it).
         """
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
@@ -182,8 +227,6 @@ class AstLowerer(ast.NodeVisitor):
                 err_msg = "Unsupported expression-call: " + ast.dump(func)
                 raise UnsupportedError(err_msg)
         elif isinstance(node, ast.Pass):
-            rtnval = None
-        elif isinstance(node, ast.Return) and node.value is None:
             rtnval = None
         else:
             err_msg = "Unsupported statement: " + ast.dump(node)
@@ -252,11 +295,21 @@ def lower(logic: Any) -> list:
 
         :returns: A list of IR statement nodes.
         :raises UnsupportedError: When the function is not a single-argument
-                                  ``def`` or its body uses constructs outside
-                                  the sublanguage.
+                                  ``def``, its source is not available (a
+                                  :func:`functools.partial`, a callable
+                                  instance, a function built by ``exec``) or
+                                  its body uses constructs outside the
+                                  sublanguage. An early ``return`` is outside
+                                  the sublanguage; only a final top-level bare
+                                  ``return`` is accepted.
     """
-    source = textwrap.dedent(inspect.getsource(logic))
-    tree = ast.parse(source).body[0]
+    try:
+        source = textwrap.dedent(inspect.getsource(logic))
+        tree = ast.parse(source).body[0]
+    except (TypeError, OSError, SyntaxError, IndexError) as source_err:
+        err_msg = "logic source is not available for lowering: {!r} ({})".format(
+            logic, source_err)
+        raise UnsupportedError(err_msg) from source_err
     if not isinstance(tree, ast.FunctionDef):
         err_msg = "logic must be a top-level function"
         raise UnsupportedError(err_msg)
@@ -266,6 +319,9 @@ def lower(logic: Any) -> list:
 
     pdv_argname = tree.args.args[0].arg
     lowerer = AstLowerer(pdv_name=pdv_argname)
-    stmts_with_none = [lowerer.lower_stmt(node=s) for s in tree.body]
+    body = list(tree.body)
+    if len(body) > 0 and isinstance(body[-1], ast.Return) and body[-1].value is None:
+        body = body[:-1]
+    stmts_with_none = [lowerer.lower_stmt(node=s) for s in body]
     rtnval = [s for s in stmts_with_none if s is not None]
     return rtnval

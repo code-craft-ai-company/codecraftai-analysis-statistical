@@ -48,10 +48,19 @@ class TypeMap:
 
             :returns: ``(stype, length, fmt)`` for known type codes, or
                       ``None`` when the code is not mapped (the engine will
-                      auto-infer in that case).
+                      auto-infer in that case). A type code that is not a key
+                      itself is also looked up by its ``name`` attribute, so a
+                      map keyed by name strings resolves driver constants such
+                      as python-oracledb's ``DbType`` objects (``cursor.description``
+                      carries ``oracledb.DB_TYPE_NUMBER``, whose ``name`` is
+                      ``"DB_TYPE_NUMBER"``).
         """
         type_code = description_entry[1]
         entry = self._entries.get(type_code)
+        if entry is None:
+            type_name = getattr(type_code, "name", None)
+            if isinstance(type_name, str):
+                entry = self._entries.get(type_name)
         if entry is None:
             rtnval = None
         elif callable(entry):

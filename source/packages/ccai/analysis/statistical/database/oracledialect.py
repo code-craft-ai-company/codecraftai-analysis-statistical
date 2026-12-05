@@ -23,9 +23,10 @@ _NUMERIC_RESOLVER = NumericResolver.from_description
 class OracleDialect(Dialect):
     """
         Oracle dialect. Read-path keys are DbType object *name strings* (for
-        example ``"DB_TYPE_NUMBER"``). At runtime the caller binds the real
-        ``oracledb`` singletons by building a derivative
-        :class:`TypeMap`.
+        example ``"DB_TYPE_NUMBER"``); :meth:`TypeMap.resolve` matches the
+        ``oracledb`` DbType objects in ``cursor.description`` through their
+        ``name``, so ``TYPE_MAP`` can be passed to :class:`DatabaseReader`
+        as is.
     """
 
     NAME = "oracle"

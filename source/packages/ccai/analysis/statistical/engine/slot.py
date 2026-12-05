@@ -12,8 +12,6 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
-
-from ccai.analysis.statistical.types.constants import NUM
 from ccai.analysis.statistical.types.typeregistry import TypeRegistry
 
 
@@ -34,7 +32,8 @@ class Slot:
             Initialize the :class:`Slot`.
 
             :param stype: The storage-type name (for example ``NUM``).
-            :param length: The fixed storage length.
+            :param length: The fixed storage length; ``None`` for a ``char``
+                           source column of unknown length (no truncation).
             :param fmt: Default output format spec for this slot.
             :param informat: Default input informat spec for this slot.
             :param retain: ``True`` when the slot value must survive the
@@ -48,8 +47,5 @@ class Slot:
         self.informat = informat
         self.retain = retain
         handler = TypeRegistry.get(name=stype)
-        if stype == NUM:
-            self.value = handler.missing
-        else:
-            self.value = ""
+        self.value = handler.missing
         return

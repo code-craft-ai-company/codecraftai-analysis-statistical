@@ -18,7 +18,9 @@ Drivers don't agree on what a "type code" even is:
 
 * psycopg uses integer OIDs (``1700`` is ``NUMERIC``);
 * PyMySQL uses ``FIELD_TYPE`` integers (``246`` is ``NEWDECIMAL``);
-* oracledb uses ``DbType`` objects (``DB_TYPE_NUMBER``);
+* oracledb uses ``DbType`` objects (``DB_TYPE_NUMBER``); the Oracle map is
+  keyed by their names and :class:`TypeMap` matches a type code through its
+  ``name`` attribute, so ``OracleDialect.TYPE_MAP`` works with a live cursor;
 * pyodbc uses Python type objects (``decimal.Decimal``).
 
 The :class:`TypeMap` shape is identical across all of them. Each shipped
