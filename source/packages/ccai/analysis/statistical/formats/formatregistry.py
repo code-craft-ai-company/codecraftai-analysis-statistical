@@ -17,6 +17,7 @@ from typing import Any
 from collections.abc import Callable
 
 from ccai.analysis.statistical.formats.formatspec import FormatSpec
+from ccai.analysis.statistical.formats.numericformat import NumericFormat
 from ccai.analysis.statistical.missing.missing import Missing
 
 
@@ -64,6 +65,8 @@ class FormatRegistry:
             :param spec: The format spec string, or ``None`` for the default.
 
             :returns: The formatted text representation of ``value``.
+            :raises ValueError: When ``spec`` cannot be parsed.
+            :raises KeyError: When the spec names an unregistered format.
         """
         if isinstance(value, Missing):
             rtnval = repr(value)
@@ -71,7 +74,9 @@ class FormatRegistry:
             parsed = FormatSpec.parse(spec=spec)
             fn = cls._formats.get(parsed.name)
             if fn is None:
-                if parsed.name == "":
+                if parsed.name == "" and (parsed.width is not None or parsed.decimals is not None):
+                    rtnval = NumericFormat()(value, parsed.width, parsed.decimals)
+                elif parsed.name == "":
                     rtnval = cls._default_display(value=value)
                 else:
                     err_msg_lines = [

@@ -13,6 +13,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 from collections.abc import Iterable
 
+from ccai.analysis.statistical.readers.bykey import ByKey
 from ccai.analysis.statistical.readers.peekable import Peekable
 from ccai.analysis.statistical.readers.reader import Reader
 
@@ -49,11 +50,13 @@ class SetReader(Reader):
 
             :returns: A tuple of BY-key values, or ``None`` when ``row`` is
                       ``None``.
+            :raises KeyError: When a BY variable is not a column of ``row``
+                              (see :meth:`ByKey.extract`).
         """
         if row is None:
             rtnval = None
         else:
-            rtnval = tuple(row.get(name) for name in self._by)
+            rtnval = ByKey.extract(row=row, by=self._by)
         return rtnval
 
     def has_more(self) -> bool:

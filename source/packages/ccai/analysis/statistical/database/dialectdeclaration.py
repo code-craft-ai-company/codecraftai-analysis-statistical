@@ -15,6 +15,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 import os
 import re
 
+from ccai.analysis.statistical.database.databasereader import DatabaseReader
 from ccai.analysis.statistical.database.dialect import NUMERIC_SENTINEL
 from ccai.analysis.statistical.database.mysqldialect import MySqlDialect
 from ccai.analysis.statistical.database.numericresolver import NumericResolver
@@ -32,6 +33,12 @@ class DialectDeclaration:
         semantics (rounding, fixed scale, collation). Unmappable type names
         raise :class:`ValueError` at the point of declaration, so a typo or an
         unsupported type fails loud rather than silently mangling data.
+
+        A character type without ``(n)`` gets a length of 1 only when it is a
+        fixed ``CHAR`` (SQL: ``CHAR`` means ``CHAR(1)``); unbounded types such
+        as ``TEXT``, ``CLOB`` or a bare ``VARCHAR`` get
+        :data:`DatabaseReader.DEFAULT_CHAR_LENGTH`, the same default the
+        cursor-description path uses.
     """
 
     DIALECTS: dict = {
@@ -40,6 +47,8 @@ class DialectDeclaration:
         "mysql": MySqlDialect,
         "sqlserver": SqlServerDialect,
     }
+
+    FIXED_CHAR_TYPES: tuple = ("CHAR", "CHARACTER", "NCHAR")
 
     _PATTERN = re.compile(r"^\s*([A-Za-z0-9_ ]+?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\s*$")
 
@@ -108,7 +117,13 @@ class DialectDeclaration:
             stype, length, _ = NumericResolver.resolve(precision=precision)
             rtnval = {"name": name, "stype": stype, "length": length, "fmt": fmt}
         elif kind == CHAR:
-            rtnval = {"name": name, "stype": CHAR, "length": precision, "fmt": fmt}
+            if precision is not None:
+                length = precision
+            elif canonical_type in cls.FIXED_CHAR_TYPES:
+                length = 1
+            else:
+                length = DatabaseReader.DEFAULT_CHAR_LENGTH
+            rtnval = {"name": name, "stype": CHAR, "length": length, "fmt": fmt}
         else:
             rtnval = {"name": name, "stype": NUM, "length": 8, "fmt": fmt}
         return rtnval

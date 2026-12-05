@@ -11,6 +11,7 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
+import os
 import re
 
 
@@ -54,13 +55,23 @@ class FormatSpec:
                          ``None`` and the empty string produce a default spec.
 
             :returns: A :class:`FormatSpec` instance.
+            :raises ValueError: When ``spec`` is not of the form
+                                ``[$|name][width][.decimals]``; an unreadable
+                                spec is an error, never "no format" (SAS
+                                rejects it when the step is compiled).
         """
         if spec is None or spec == "":
             rtnval = cls(name="", width=None, decimals=None)
         else:
             match = cls._PATTERN.match(spec)
             if match is None:
-                rtnval = cls(name="", width=None, decimals=None)
+                err_msg_lines = [
+                    "Unable to parse the format specification.",
+                    "    spec: {!r}".format(spec),
+                    "    expected: [$|name][width][.decimals], for example DOLLAR8.2, DATE9., 8.2 or $10.",
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ValueError(err_msg)
             else:
                 raw_name = match.group(1)
                 raw_width = match.group(2)

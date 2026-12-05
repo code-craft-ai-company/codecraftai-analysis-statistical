@@ -252,9 +252,17 @@ def _run_stmts(stmts, pdv):
         elif isinstance(s, Output): pdv.output()
         elif isinstance(s, Delete): pdv.delete()
 
+def _has_output(stmts):
+    return any(isinstance(s, Output) or (isinstance(s, If) and
+               (_has_output(s.body) or _has_output(s.orelse))) for s in stmts)
+
 def ir_logic(stmts):
-    """Turn lowered IR back into a `logic(pdv)` callable (interpreted)."""
-    return lambda pdv: _run_stmts(stmts, pdv)
+    """Turn lowered IR back into a `logic(pdv)` callable (interpreted). The
+    `explicit_output` attribute tells the engine the step has an OUTPUT
+    statement (SAS: no implicit output on any iteration)."""
+    runner = lambda pdv: _run_stmts(stmts, pdv)
+    runner.explicit_output = _has_output(stmts)
+    return runner
 
 
 def compile_logic(logic):

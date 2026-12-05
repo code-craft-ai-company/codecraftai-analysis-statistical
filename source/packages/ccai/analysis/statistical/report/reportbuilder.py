@@ -61,8 +61,9 @@ class ReportBuilder:
 
         available = set(source_cols) - retained
         lines: list[Line] = []
+        loop_state: dict = {"touched": set(), "output_seen": False}
         for index, stmt in enumerate(stmts):
-            cls._narrate(index=index, stmt=stmt, available=available,
+            cls._narrate(index=index, stmt=stmt, available=available, loop_state=loop_state,
                          lines=lines)
 
         all_batch = True
@@ -71,7 +72,7 @@ class ReportBuilder:
                 all_batch = False
                 break
 
-        if all_batch is True and len(lines) > 0:
+        if all_batch is True and len(lines) > 0 and len(retained) == 0:
             path = "vector"
         else:
             path = "hybrid"
@@ -80,7 +81,7 @@ class ReportBuilder:
         return rtnval
 
     @classmethod
-    def _narrate(cls, index: int, stmt: Any, available: set[str],
+    def _narrate(cls, index: int, stmt: Any, available: set[str], loop_state: dict,
                  lines: list[Line]) -> None:
         """
             Add a :class:`Line` for ``stmt`` to ``lines`` and update
@@ -89,6 +90,11 @@ class ReportBuilder:
             :param index: The statement index.
             :param stmt: The IR statement node.
             :param available: The mutable available-columns set.
+            :param loop_state: Mutable ``{"touched": set, "output_seen": bool}``
+                               -- the names read or assigned by earlier loop
+                               statements and whether one of them can call
+                               ``output()`` (the scheduler never batches an
+                               assignment past those).
             :param lines: The accumulating output list.
 
             :returns: ``None``
@@ -109,6 +115,18 @@ class ReportBuilder:
                     lines.append(Line(index=index, stmt="assign", klass="loop",
                                       category="dependency", reason=reason,
                                       blockers=blockers))
+                    available.discard(stmt.target)
+                elif stmt.target in loop_state["touched"]:
+                    reason = "an earlier sequential statement uses: {}".format(stmt.target)
+                    lines.append(Line(index=index, stmt="assign", klass="loop",
+                                      category="dependency", reason=reason,
+                                      blockers=[stmt.target]))
+                    available.discard(stmt.target)
+                elif loop_state["output_seen"] is True:
+                    reason = "follows a sequential output() that would see its value"
+                    lines.append(Line(index=index, stmt="assign", klass="loop",
+                                      category="dependency", reason=reason,
+                                      blockers=["output"]))
                     available.discard(stmt.target)
                 else:
                     lines.append(Line(index=index, stmt="assign", klass="batch",
@@ -140,6 +158,12 @@ class ReportBuilder:
             lines.append(Line(index=index, stmt=label, klass="loop",
                               category="cardinality",
                               reason="changes output cardinality"))
+
+        if len(lines) > 0 and lines[-1].index == index and lines[-1].klass == "loop":
+            loop_state["touched"] = (loop_state["touched"] | Scheduler.assigned(stmt=stmt)
+                                     | Scheduler.stmt_reads(stmt=stmt))
+            if Scheduler.may_output(stmt=stmt) is True:
+                loop_state["output_seen"] = True
         return
 
 

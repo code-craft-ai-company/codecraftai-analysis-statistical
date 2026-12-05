@@ -12,9 +12,12 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
+import logging
+import numbers
 from typing import Any
 from collections.abc import Callable
 
+from ccai.analysis.statistical.engine.outputdetector import EXPLICIT_OUTPUT_ATTRIBUTE
 from ccai.analysis.statistical.ir.nodes.assignnode import AssignNode
 from ccai.analysis.statistical.ir.nodes.autonode import AutoNode
 from ccai.analysis.statistical.ir.nodes.binopnode import BinOpNode
@@ -33,6 +36,12 @@ from ccai.analysis.statistical.missing.missing import Missing
 from ccai.analysis.statistical.missing.missingfactory import MISSING
 
 
+logger = logging.getLogger(__name__)
+
+
+DIVISION_OPERATORS: tuple = ("/", "//", "%")
+
+
 _ARITH = {
     "+": lambda a, b: a + b,
     "-": lambda a, b: a - b,
@@ -42,6 +51,18 @@ _ARITH = {
     "//": lambda a, b: a // b,
     "**": lambda a, b: a ** b,
 }
+
+
+def is_zero_divisor(value: Any) -> bool:
+    """
+        Indicate whether ``value`` is a zero divisor (a missing value is not).
+
+        :param value: The right operand of a division.
+
+        :returns: ``True`` for a numeric zero.
+    """
+    rtnval = isinstance(value, numbers.Number) and value == 0
+    return rtnval
 
 _CMP = {
     "==": lambda a, b: a == b,
@@ -68,7 +89,14 @@ class IrInterpreter:
             :param node: An IR expression node.
             :param pdv: The :class:`ObservationEngine` instance.
 
-            :returns: The evaluated value.
+            :returns: The evaluated value. ``and`` / ``or`` short-circuit and
+                      return the deciding operand, as in Python. Division
+                      (``/``, ``//``, ``%``) by zero returns :data:`MISSING`
+                      with a NOTE, as SAS does: "SAS prints a note in the log
+                      and assigns a missing value to the result if you try to
+                      perform an illegal operation, such as dividing by zero"
+                      (SAS 9.4 Language Reference: Concepts, "Missing Values",
+                      https://support.sas.com/documentation/cdl/en/lrcon/65287/HTML/default/p17j9efnrdlz0gn1d19ete4ik8sb.htm).
             :raises UnsupportedError: For unrecognised expression nodes.
         """
         if isinstance(node, ConstNode):
@@ -96,17 +124,23 @@ class IrInterpreter:
         elif isinstance(node, BinOpNode):
             left_val = cls.eval_expr(node=node.left, pdv=pdv)
             right_val = cls.eval_expr(node=node.right, pdv=pdv)
-            rtnval = _ARITH[node.op](left_val, right_val)
+            if node.op in DIVISION_OPERATORS and is_zero_divisor(value=right_val) is True:
+                logger.info("NOTE: Division by zero detected; the result has been set to missing.")
+                rtnval = MISSING
+            else:
+                rtnval = _ARITH[node.op](left_val, right_val)
         elif isinstance(node, CompareNode):
             left_val = cls.eval_expr(node=node.left, pdv=pdv)
             right_val = cls.eval_expr(node=node.right, pdv=pdv)
             rtnval = _CMP[node.op](left_val, right_val)
         elif isinstance(node, BoolOpNode):
-            evaluated = [cls.eval_expr(node=v, pdv=pdv) for v in node.values]
-            if node.op == "and":
-                rtnval = all(evaluated)
-            else:
-                rtnval = any(evaluated)
+            rtnval = None
+            for operand in node.values:
+                rtnval = cls.eval_expr(node=operand, pdv=pdv)
+                if node.op == "and" and bool(rtnval) is False:
+                    break
+                if node.op == "or" and bool(rtnval) is True:
+                    break
         else:
             err_msg = "Unsupported IR expression: " + repr(node)
             raise UnsupportedError(err_msg)
@@ -145,10 +179,32 @@ def ir_logic(stmts: list) -> Callable[[Any], None]:
 
         :param stmts: The IR statements.
 
-        :returns: A callable suitable for :class:`ObservationEngine`.
+        :returns: A callable suitable for :class:`ObservationEngine`. Its
+                  ``explicit_output`` attribute tells the engine whether the
+                  statements contain an :class:`OutputNode`.
     """
     def runner(pdv: Any) -> None:
         IrInterpreter.run_stmts(stmts=stmts, pdv=pdv)
         return
+    setattr(runner, EXPLICIT_OUTPUT_ATTRIBUTE, contains_output(stmts=stmts))
     rtnval = runner
+    return rtnval
+
+
+def contains_output(stmts: list) -> bool:
+    """
+        Indicate whether IR statements contain an :class:`OutputNode`.
+
+        :param stmts: A list of IR statement nodes.
+
+        :returns: ``True`` when an output statement is present at any depth.
+    """
+    rtnval = False
+    for stmt in stmts:
+        if isinstance(stmt, OutputNode):
+            rtnval = True
+        elif isinstance(stmt, IfNode):
+            rtnval = contains_output(stmts=stmt.body) or contains_output(stmts=stmt.orelse)
+        if rtnval is True:
+            break
     return rtnval

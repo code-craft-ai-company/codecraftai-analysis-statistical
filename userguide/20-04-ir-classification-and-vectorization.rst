@@ -24,12 +24,20 @@ The IR covers a small, closed sublanguage of Python:
 * boolean ``and`` / ``or`` chains,
 * ``pdv.lag(...)`` / ``pdv.dif(...)``,
 * ``if`` / ``else`` blocks,
-* ``pdv.output()`` / ``pdv.delete()``.
+* ``pdv.output()`` / ``pdv.delete()``,
+* a final bare ``return`` (an early ``return`` is outside the sublanguage).
+
+``and`` / ``or`` short-circuit and yield the deciding operand, as in Python.
+Arithmetic follows SAS where Python and SAS differ: division (``/``, ``//``,
+``%``) by zero yields missing with a ``NOTE``, a missing operand yields missing,
+and integer results never wrap around.
 
 Logic that strays outside the sublanguage -- comprehensions, calls to
-arbitrary functions, dynamic indexing, etc. -- raises :class:`UnsupportedError`
-during lowering, and the executor falls back to running the original Python
-function through the reference engine. The result is still correct; only the
+arbitrary functions, dynamic indexing, an early ``return``, ``lag``/``dif``
+with a non-literal depth, callables without source (``functools.partial``,
+callable instances, functions built by ``exec``), etc. -- raises
+:class:`UnsupportedError` during lowering, and the executor falls back to
+running the original Python function through the reference engine. The result is still correct; only the
 fast path is unavailable.
 
 Classification
@@ -80,6 +88,12 @@ Three execution paths
   engine runs only the sequential residual.
 * **fallback** -- lowering failed. The original function runs unchanged
   through the reference engine.
+
+A step with ``retain`` variables always runs hybrid (the retained slots live in
+the engine's PDV), and a step whose variable names differ only in case falls
+back (the PDV treats them as one variable). A vectorizable assignment is never
+batched ahead of an earlier sequential statement that reads or assigns its
+target or that can call ``output()``.
 
 Bit-equal output is the contract. Every test that pins the executor against
 the reference engine in ``tests/.../oracle/`` enforces it.

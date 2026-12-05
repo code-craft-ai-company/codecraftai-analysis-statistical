@@ -18,7 +18,7 @@ from ccai.analysis.statistical.readers.setreader import SetReader
 def test_by_group_accumulate_via_factory(sales_dataset: list[dict]):
     """
         Run the canonical BY-group accumulation against the factory-supplied
-        sales dataset and verify the running totals.
+        sales dataset and verify one total per customer (SAS OUTPUT rule).
 
         :param sales_dataset: Dataset injected by the ``sales_dataset``
                               parameter origination.
@@ -37,7 +37,7 @@ def test_by_group_accumulate_via_factory(sales_dataset: list[dict]):
                                retain={"total": 0})
     rows = list(engine)
     totals = [row["total"] for row in rows]
-    expected = [10, 25, 7, 20, 25]
+    expected = [25, 7, 25]
     same = totals == expected
     assert same is True
     return

@@ -32,9 +32,18 @@ shim). For each BY group the reader:
 
 * combines rows positionally (not Cartesian),
 * fills in retained values from sources that have exhausted within the group,
-* reports ``IN=`` flags (``1`` when a source contributed this row,
-  ``0`` otherwise),
+* reports ``IN=`` flags: ``1`` once a source has contributed a row to the
+  current BY group, for the rest of that group, and ``0`` otherwise (SAS
+  ``IN=`` data set option: "The value remains as long as that BY group is still
+  being processed"),
 * later sources win on shared column names.
+
+BY variable names match columns case-insensitively. A BY variable that is not a
+column of the input raises :class:`KeyError` ("BY variable ... is not on input
+data set", as SAS stops), and a ``None``/``NULL`` BY value is a missing value
+that sorts lowest. Pass the same ``by=`` list to the reader and to the engine;
+the engine raises :class:`SemanticError` when it has BY variables the reader
+does not key on.
 
 .. code-block:: python
 

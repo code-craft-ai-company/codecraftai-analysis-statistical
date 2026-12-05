@@ -11,7 +11,6 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
-import numpy as np
 from typing import Any
 
 from ccai.analysis.statistical.columnar.columnframe import ColumnFrame
@@ -47,7 +46,7 @@ class ColumnarStep(CompiledStep):
             if len(row_buffer) == 0:
                 rtnval = ColumnFrame(columns={}, row_count=0, order=[])
                 return rtnval
-            order = list(row_buffer[0].keys())
+            order = ColumnBuilder.column_names(rows=row_buffer)
             cols = ColumnBuilder.build(rows=row_buffer)
             row_count = len(row_buffer)
 
@@ -58,11 +57,8 @@ class ColumnarStep(CompiledStep):
             for stmt in batch:
                 evaluated = VectorEvaluator.evaluate(node=stmt.expr,
                                                      cols=cols)
-                if np.ndim(evaluated) == 0:
-                    broadcast = np.full(row_count, evaluated)
-                else:
-                    broadcast = evaluated
-                cols[stmt.target] = broadcast
+                cols[stmt.target] = self._batch_column(evaluated=evaluated,
+                                                       row_count=row_count)
                 if stmt.target not in order_out:
                     order_out.append(stmt.target)
             rtnval = ColumnFrame(columns=cols, row_count=row_count,

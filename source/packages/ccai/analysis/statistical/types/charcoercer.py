@@ -30,11 +30,13 @@ class CharCoercer:
             Coerce ``value`` to ``char`` at the given storage length.
 
             :param value: The value to coerce.
-            :param length: Storage length in characters.
+            :param length: Storage length in characters; ``None`` stores the
+                           value without truncation (a source column whose
+                           length is not known).
 
             :returns: The truncated string representation of ``value``.
         """
-        if isinstance(value, Missing):
+        if isinstance(value, Missing) or value is None:
             rtnval = ""
         elif isinstance(value, str):
             rtnval = value[:length]

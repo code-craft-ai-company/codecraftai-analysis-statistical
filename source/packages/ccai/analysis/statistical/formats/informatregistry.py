@@ -11,6 +11,7 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
+import os
 from typing import Any
 from collections.abc import Callable
 
@@ -59,12 +60,25 @@ class InformatRegistry:
             :param text: The text to parse.
             :param spec: The informat spec string, or ``None``.
 
-            :returns: The parsed value, or the original text when the name is
-                      not registered.
+            :returns: The parsed value, or the original text when the spec has
+                      no informat name (``None``, ``""`` or a bare width).
+            :raises ValueError: When ``spec`` cannot be parsed.
+            :raises KeyError: When the spec names an unregistered informat (an
+                              unknown informat is an error in SAS, not a
+                              pass-through).
         """
         parsed = FormatSpec.parse(spec=spec)
         fn = cls._informats.get(parsed.name)
-        if fn is None:
+        if fn is None and parsed.name != "":
+            err_msg_lines = [
+                "No informat converter is registered for the requested name.",
+                "    requested: {}".format(parsed.name),
+                "    spec:      {}".format(spec),
+                "    registered: {}".format(sorted(cls._informats.keys())),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise KeyError(err_msg)
+        elif fn is None:
             rtnval = text
         else:
             rtnval = fn(text, parsed.width)

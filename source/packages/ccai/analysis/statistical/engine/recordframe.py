@@ -12,8 +12,10 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
+import math
 from typing import Any
 
+from ccai.analysis.statistical.engine.caseinsensitivedict import CaseInsensitiveDict
 from ccai.analysis.statistical.engine.slot import Slot
 from ccai.analysis.statistical.formats.formatregistry import FormatRegistry
 from ccai.analysis.statistical.missing.missing import Missing
@@ -27,6 +29,10 @@ class RecordFrame:
         The Program Data Vector. Holds one :class:`Slot` per declared variable
         in declaration order and owns the load-bearing top-of-step reset rule:
         non-retained slots reset to missing; retained slots survive.
+
+        Variable names are case-insensitive, as in SAS: ``pdv["ID"]`` and
+        ``pdv["id"]`` are the same slot, and the spelling of the first
+        reference is kept for output.
     """
 
     def __init__(self) -> None:
@@ -35,7 +41,8 @@ class RecordFrame:
 
             :returns: ``None``
         """
-        self._slots: dict = {}
+        self._slots: CaseInsensitiveDict = CaseInsensitiveDict()
+        self._untyped: set = set()
         return
 
     def declare(self, name: str, stype: str = NUM,
@@ -68,6 +75,7 @@ class RecordFrame:
         if init is not None:
             slot.value = handler.coerce(init, effective_length)
         self._slots[name] = slot
+        self._untyped.discard(name.casefold())
         return slot
 
     def get(self, name: str) -> Any:
@@ -109,8 +117,51 @@ class RecordFrame:
 
             slot = self.declare(name=name, stype=inferred_type,
                                 length=effective_length)
+        elif name.casefold() in self._untyped and self._is_null(value) is False:
+            self._assign_source_type(slot=slot, value=value)
+            self._untyped.discard(name.casefold())
         handler = TypeRegistry.get(name=slot.stype)
         slot.value = handler.coerce(value, slot.length)
+        return
+
+    @staticmethod
+    def _is_null(value: Any) -> bool:
+        """
+            Indicate whether ``value`` carries no type information.
+
+            :param value: A value read from a source or assigned by logic.
+
+            :returns: ``True`` for ``None`` (SQL ``NULL``), NaN (the pandas
+                      null) and missing values.
+        """
+        if value is None or isinstance(value, Missing):
+            rtnval = True
+        elif isinstance(value, float) and math.isnan(value):
+            rtnval = True
+        else:
+            rtnval = False
+        return rtnval
+
+    @staticmethod
+    def _assign_source_type(slot: Slot, value: Any) -> None:
+        """
+            Type a source-read slot from a non-null value. A ``char`` source
+            column gets no fixed length: SAS takes the length of a variable
+            read by SET/MERGE from the input data set's descriptor, never from
+            the first observation, and a row dictionary carries no descriptor
+            (declare the column, or use a dialect, to fix its length).
+
+            :param slot: The slot to (re)type.
+            :param value: The first non-null value read for the slot.
+
+            :returns: ``None``
+        """
+        inferred_type = TypeRegistry.infer(value=value)
+        slot.stype = inferred_type
+        if inferred_type == CHAR:
+            slot.length = None
+        else:
+            slot.length = TypeRegistry.get(name=inferred_type).default_length
         return
 
     def mark_retained(self, name: str) -> None:
@@ -136,10 +187,7 @@ class RecordFrame:
         for slot in self._slots.values():
             if slot.retain is False:
                 handler = TypeRegistry.get(name=slot.stype)
-                if slot.stype == NUM:
-                    slot.value = handler.missing
-                else:
-                    slot.value = ""
+                slot.value = handler.missing
         return
 
     def load(self, row: dict) -> None:
@@ -148,13 +196,27 @@ class RecordFrame:
             as retained (source variables retain across the reset; the next
             read overwrites them).
 
+            A column that is not declared is typed from its first non-null
+            value: until one arrives (a leading ``NULL``), the slot holds
+            :data:`MISSING` and stays untyped, so a nullable text column is not
+            typed ``num`` by a ``NULL`` in its first row. An undeclared ``char``
+            column is stored without a fixed length (see
+            :meth:`_assign_source_type`).
+
             :param row: A ``{var: value}`` row from a reader.
 
             :returns: ``None``
         """
         for name, value in row.items():
+            slot = self._slots.get(name)
+            if slot is None:
+                slot = self.declare(name=name, stype=NUM)
+                if self._is_null(value) is True:
+                    self._untyped.add(name.casefold())
+                else:
+                    self._assign_source_type(slot=slot, value=value)
             self.set(name=name, value=value)
-            self._slots[name].retain = True
+            slot.retain = True
         return
 
     def formatted(self, name: str, spec: str | None = None) -> str:
@@ -191,16 +253,24 @@ class RecordFrame:
             :returns: A dictionary of the selected variables in declaration
                       order, renamed as requested.
         """
-        if rename is None:
-            renaming = {}
+        renaming = CaseInsensitiveDict()
+        if rename is not None:
+            renaming.update(rename)
+        if keep is None:
+            keeping = None
         else:
-            renaming = rename
+            keeping = {kname.casefold() for kname in keep}
+        if drop is None:
+            dropping = set()
+        else:
+            dropping = {dname.casefold() for dname in drop}
 
         out: dict = {}
         for name, slot in self._slots.items():
-            if keep is not None and name not in keep:
+            folded = name.casefold()
+            if keeping is not None and folded not in keeping:
                 continue
-            if drop is not None and name in drop:
+            if folded in dropping:
                 continue
             out_name = renaming.get(name, name)
             out[out_name] = slot.value
@@ -209,9 +279,9 @@ class RecordFrame:
     @property
     def slots(self) -> dict:
         """
-            Direct access to the underlying slot dictionary for inspection.
+            Direct access to the underlying slot mapping for inspection.
 
-            :returns: The internal slot dictionary.
+            :returns: The internal slot mapping (case-insensitive names).
         """
         rtnval = self._slots
         return rtnval

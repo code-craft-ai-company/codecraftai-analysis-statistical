@@ -12,10 +12,15 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
+import os
 from collections import deque
 from typing import Any
 from collections.abc import Callable, Iterator
 
+from ccai.errors.exceptions import SemanticError
+
+from ccai.analysis.statistical.engine.caseinsensitivedict import CaseInsensitiveDict
+from ccai.analysis.statistical.engine.outputdetector import OutputDetector
 from ccai.analysis.statistical.engine.phase import Phase
 from ccai.analysis.statistical.engine.recordframe import RecordFrame
 from ccai.analysis.statistical.engine.statefulfunctions import StatefulFunctions
@@ -33,6 +38,16 @@ class ObservationEngine(StatefulFunctions):
         ``pdv``) and uses ``pdv[name]`` / ``pdv[name] = value`` to read/write
         slots, ``pdv.lag(value)``, ``pdv.dif(value)``, ``pdv.first[by_name]``,
         ``pdv.last[by_name]``, ``pdv.output()``, and ``pdv.delete()``.
+
+        Output follows the DATA step: "By default, every DATA step contains an
+        implicit OUTPUT statement at the end of each iteration ... Once you
+        use an OUTPUT statement to write an observation to any one data set,
+        however, there is no implicit OUTPUT statement at the end of the DATA
+        step" (SAS 9.4 Statements: Reference, OUTPUT statement,
+        https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000194540.htm).
+        Whether the logic contains an ``output()`` call is decided before the
+        first row is read (see :class:`OutputDetector`), so
+        ``if pdv.last["x"]: pdv.output()`` emits one row per BY group.
     """
 
     def __init__(self, reader: Reader, logic: Callable[[Any], None],
@@ -41,7 +56,8 @@ class ObservationEngine(StatefulFunctions):
                  declare: list | None = None,
                  keep: list | None = None,
                  drop: list | None = None,
-                 rename: dict | None = None) -> None:
+                 rename: dict | None = None,
+                 explicit_output: bool | None = None) -> None:
         """
             Initialize the :class:`ObservationEngine`.
 
@@ -55,6 +71,11 @@ class ObservationEngine(StatefulFunctions):
             :param keep: Optional KEEP projection.
             :param drop: Optional DROP projection.
             :param rename: Optional ``{old: new}`` renaming.
+            :param explicit_output: ``True`` when the logic writes its rows with
+                                    ``pdv.output()`` (no implicit output at the
+                                    bottom of any iteration); ``False`` for
+                                    implicit output only; ``None`` detects it
+                                    from the logic callable.
 
             :returns: ``None``
         """
@@ -95,15 +116,19 @@ class ObservationEngine(StatefulFunctions):
         self._drop = drop
         self._rename = rename
 
+        if explicit_output is None:
+            self._explicit_output = OutputDetector.calls_output(logic=logic)
+        else:
+            self._explicit_output = explicit_output
+
         self._prev_key: tuple | None = None
-        self.first: dict = {}
-        self.last: dict = {}
-        self.in_: dict = {}
+        self.first: CaseInsensitiveDict = CaseInsensitiveDict()
+        self.last: CaseInsensitiveDict = CaseInsensitiveDict()
+        self.in_: CaseInsensitiveDict = CaseInsensitiveDict()
         self.n = 0
         self.eof = False
         self._lag_queues: dict = {}
         self._output_buffer: deque = deque()
-        self._explicit_output = False
         self._deleted = False
         self.phase = Phase.TOP_OF_STEP
         return
@@ -158,11 +183,26 @@ class ObservationEngine(StatefulFunctions):
             Emit the current row to the output buffer.
 
             :returns: ``None``
+            :raises SemanticError: When the engine was set up for implicit
+                                   output (``output()`` was not detected in the
+                                   logic and ``explicit_output`` was not
+                                   ``True``); earlier rows were then already
+                                   written implicitly.
         """
+        if self._explicit_output is False:
+            err_msg_lines = [
+                "pdv.output() was called by logic that was set up for implicit output.",
+                "    logic: {!r}".format(self._logic),
+                "In SAS a step that contains an OUTPUT statement has no implicit output at",
+                "the bottom of any iteration. The output() call was not found in the logic",
+                "callable itself (for example it is made from a helper function); pass",
+                "explicit_output=True to ObservationEngine.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg)
         snapshot = self._frame.snapshot(keep=self._keep, drop=self._drop,
                                         rename=self._rename)
         self._output_buffer.append(snapshot)
-        self._explicit_output = True
         return
 
     def delete(self) -> None:
@@ -230,7 +270,6 @@ class ObservationEngine(StatefulFunctions):
             raise StopIteration
 
         self._frame.reset_non_retained()
-        self._explicit_output = False
         self._deleted = False
 
         if self._reader.has_more() is False:
@@ -238,9 +277,18 @@ class ObservationEngine(StatefulFunctions):
             raise StopIteration
 
         row, in_flags, cur_key, next_key = self._reader.next_obs()
+        if len(self._by) > 0 and (cur_key is None or len(cur_key) != len(self._by)):
+            err_msg_lines = [
+                "The engine has BY variables but the reader does not produce a BY key for them.",
+                "    engine by: {}".format(self._by),
+                "    reader key: {!r}".format(cur_key),
+                "Pass the same by= list to the reader and to the engine.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg)
         self.n += 1
         self._frame.load(row=row)
-        self.in_ = in_flags
+        self.in_ = CaseInsensitiveDict(in_flags)
         self.eof = not self._reader.has_more()
         self._set_by_flags(cur_key=cur_key, next_key=next_key)
 

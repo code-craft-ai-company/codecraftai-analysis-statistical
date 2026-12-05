@@ -17,8 +17,11 @@ from ccai.analysis.statistical.types.constants import CHAR
 
 def test_by_group_accumulate_with_retain_resets_at_each_group():
     """
-        ``total`` is reset by ``if first.customer`` and grows within group,
-        producing the running total per row.
+        ``total`` is reset by ``if first.customer`` and grows within group;
+        ``if last.customer then output`` writes one row per customer. SAS:
+        once a step contains an OUTPUT statement there is no implicit output
+        at the bottom of any iteration (OUTPUT statement,
+        https://support.sas.com/documentation/cdl/en/lrdict/64316/HTML/default/a000194540.htm).
     """
     sales = [
         {"region": "East", "customer": "A", "amount": 10},
@@ -43,7 +46,7 @@ def test_by_group_accumulate_with_retain_resets_at_each_group():
     rows = list(engine)
 
     totals = [r["total"] for r in rows]
-    expected = [10, 25, 7, 20, 25]
+    expected = [25, 7, 25]
     same = totals == expected
     assert same is True
     return
@@ -53,7 +56,9 @@ def test_match_merge_in_flags_and_retain_on_exhaustion():
     """
         Reproduces the match-merge fixture: 4 rows out, ``b`` retained while
         A still has rows in id=1, ``a`` retained while B still has rows in
-        id=2.
+        id=2. IN= flags stay 1 for the rest of the BY group once a source
+        contributed (SAS IN= data set option,
+        https://support.sas.com/documentation/cdl/en/ledsoptsref/69751/HTML/default/n1p1o2dsuc465nn198ovwdrj9mvy.htm).
     """
     a_rows = [{"id": 1, "a": 10}, {"id": 1, "a": 20}, {"id": 2, "a": 30}]
     b_rows = [{"id": 1, "b": 100}, {"id": 2, "b": 200}, {"id": 2, "b": 300}]
@@ -68,8 +73,8 @@ def test_match_merge_in_flags_and_retain_on_exhaustion():
     engine = ObservationEngine(reader=reader, logic=passthrough, by=["id"])
     rows = list(engine)
     summary = [(r["id"], r["a"], r["b"], r["inA"], r["inB"]) for r in rows]
-    expected = [(1, 10, 100, 1, 1), (1, 20, 100, 1, 0),
-                (2, 30, 200, 1, 1), (2, 30, 300, 0, 1)]
+    expected = [(1, 10, 100, 1, 1), (1, 20, 100, 1, 1),
+                (2, 30, 200, 1, 1), (2, 30, 300, 1, 1)]
     same = summary == expected
     assert same is True
     return

@@ -42,7 +42,8 @@ def test_match_merge_emits_positional_pairs_not_cartesian_product():
 def test_match_merge_retains_b_when_b_exhausted_within_group():
     """
         Within id=1, after B's only row is consumed, B's value remains
-        retained for the next A row (``b=100``).
+        retained for the next A row (``b=100``) and ``inB`` stays 1 for the
+        rest of the BY group (SAS IN= semantics).
     """
     a_rows = [{"id": 1, "a": 10}, {"id": 1, "a": 20}, {"id": 2, "a": 30}]
     b_rows = [{"id": 1, "b": 100}, {"id": 2, "b": 200}, {"id": 2, "b": 300}]
@@ -53,7 +54,7 @@ def test_match_merge_retains_b_when_b_exhausted_within_group():
     a_ok = second_row.get("a") == 20
     b_retained = second_row.get("b") == 100
     in_a_ok = second_in.get("inA") == 1
-    in_b_ok = second_in.get("inB") == 0
+    in_b_ok = second_in.get("inB") == 1
     assert a_ok is True
     assert b_retained is True
     assert in_a_ok is True

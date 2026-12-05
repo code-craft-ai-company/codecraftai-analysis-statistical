@@ -14,7 +14,9 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 
 
 
+from ccai.analysis.statistical.engine.caseinsensitivedict import CaseInsensitiveDict
 from ccai.analysis.statistical.missing.missingfactory import MISSING
+from ccai.analysis.statistical.readers.bykey import ByKey
 from ccai.analysis.statistical.readers.peekable import Peekable
 from ccai.analysis.statistical.readers.reader import Reader
 
@@ -27,10 +29,16 @@ class MergeReader(Reader):
         * rows from each source are combined positionally (not as a Cartesian
           product),
         * the optional ``in_flags`` map yields a ``1``/``0`` flag per source
-          telling whether that source contributed a row,
+          telling whether that source has contributed a row to the current
+          BY group; as with the SAS ``IN=`` option, "the value remains as long
+          as that BY group is still being processed"
+          (https://support.sas.com/documentation/cdl/en/ledsoptsref/69751/HTML/default/n1p1o2dsuc465nn198ovwdrj9mvy.htm),
         * once a source's last row in the group has been read, its values
           remain retained for subsequent rows of the group,
-        * when both sources contribute on the same row, the later source wins.
+        * when both sources contribute on the same row, the later source wins
+          (column names match case-insensitively),
+        * a BY variable missing from a source raises :class:`KeyError` and a
+          null BY value sorts as :data:`MISSING` (see :class:`ByKey`).
     """
 
     def __init__(self, sources: dict, by: list,
@@ -42,7 +50,8 @@ class MergeReader(Reader):
             :param by: The BY-key column names.
             :param in_flags: Optional mapping ``{source_name: in_flag_name}``;
                              when provided, ``next_obs`` reports a ``1``/``0``
-                             flag under the chosen flag name per row.
+                             flag under the chosen flag name per row (``1``
+                             once the source has contributed to the BY group).
 
             :returns: ``None``
         """
@@ -53,20 +62,23 @@ class MergeReader(Reader):
             self._in_flags = {}
         else:
             self._in_flags = dict(in_flags)
-        self._work: dict = {}
+        self._work: CaseInsensitiveDict = CaseInsensitiveDict()
         self._group: tuple | None = None
+        self._group_sources: set = set()
         self._active = False
         return
 
-    def _key(self, row: dict | None) -> tuple:
+    def _key(self, row: dict | None, source: str | None = None) -> tuple:
         """
             Compute the BY-key tuple for ``row``.
 
             :param row: A row dictionary.
+            :param source: Optional source name, for the error message.
 
             :returns: The BY-key tuple.
+            :raises KeyError: When a BY variable is not a column of ``row``.
         """
-        rtnval = tuple(row.get(name) for name in self._by)
+        rtnval = ByKey.extract(row=row, by=self._by, source=source)
         return rtnval
 
     def _min_front(self) -> tuple | None:
@@ -77,10 +89,10 @@ class MergeReader(Reader):
                       exhausted.
         """
         front_keys = []
-        for cursor in self._cursors.values():
+        for source_name, cursor in self._cursors.items():
             peeked = cursor.peek()
             if peeked is not None:
-                front_keys.append(self._key(row=peeked))
+                front_keys.append(self._key(row=peeked, source=source_name))
 
         if len(front_keys) == 0:
             rtnval = None
@@ -112,6 +124,7 @@ class MergeReader(Reader):
             if group_key is None:
                 raise StopIteration
             self._group = group_key
+            self._group_sources = set()
             self._active = True
             for column in list(self._work.keys()):
                 self._work[column] = MISSING
@@ -119,10 +132,13 @@ class MergeReader(Reader):
         in_result: dict = {}
         for source_name, cursor in self._cursors.items():
             front = cursor.peek()
-            matched = front is not None and self._key(row=front) == self._group
+            matched = (front is not None
+                       and self._key(row=front, source=source_name) == self._group)
+            if matched is True:
+                self._group_sources.add(source_name)
             if source_name in self._in_flags:
                 flag_name = self._in_flags[source_name]
-                in_result[flag_name] = 1 if matched is True else 0
+                in_result[flag_name] = 1 if source_name in self._group_sources else 0
             if matched is True:
                 popped = cursor.pop()
                 for column, value in popped.items():
